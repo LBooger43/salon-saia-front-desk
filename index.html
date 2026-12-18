@@ -83,6 +83,11 @@ textarea{min-height:80px;resize:vertical}
 .feed{display:flex;flex-direction:column;gap:10px}
 .entry{background:var(--surface);border:1px solid var(--line);border-left:4px solid var(--stripe,var(--line));border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:6px;min-width:0}
 .entry.resolved{opacity:.72}
+.pm-thread{display:flex;flex-direction:column;gap:8px}
+.pm-msg{max-width:85%;align-self:flex-start;padding:8px 12px;border-radius:14px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:2px}
+.pm-msg.mine{align-self:flex-end;background:var(--private-soft,var(--accent-soft));border-color:var(--private,var(--accent))}
+.pm-new{display:inline-block;background:var(--warn);color:#fff;border-radius:999px;padding:1px 8px;font-size:12px;font-weight:700}
+.pm-head{all:unset;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%}
 .row{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
 .name{font-weight:600;font-size:1.02rem}
 .repeat{font-size:.72rem;font-weight:600;color:var(--crit);background:color-mix(in srgb,var(--crit) 14%,transparent);padding:2px 8px;border-radius:99px;margin-left:6px}
@@ -227,6 +232,7 @@ input[type=date]{min-width:0;min-height:42px;-webkit-appearance:none;appearance:
       <button role="tab" id="tab-supplies" aria-selected="false">Supplies</button>
       <button role="tab" id="tab-cash" aria-selected="false">Cash out</button>
       <button role="tab" id="tab-chat" aria-selected="false">Team 💬</button>
+      <button role="tab" id="tab-pm" class="priv" aria-selected="false" hidden>Private 🔒</button>
       <button role="tab" id="tab-time" aria-selected="false">Time off</button>
       <button role="tab" id="tab-oo" aria-selected="false">1:1s</button>
       <button role="tab" id="tab-apps" class="priv" aria-selected="false" hidden>Applicants</button>
@@ -452,6 +458,24 @@ input[type=date]{min-width:0;min-height:42px;-webkit-appearance:none;appearance:
         <div class="pprev" id="pp-msg"></div>
         <span class="form-err" id="msgErr"></span>
         <div class="feed" id="msgFeed"></div>
+      </div>
+    </section>
+
+    <!-- PRIVATE MESSAGES (a manager and one team member; every manager can read them) -->
+    <section id="view-pm" hidden style="display:flex;flex-direction:column;gap:16px">
+      <div class="quick" id="pmNewBox" hidden>
+        <h2 class="h2">🔒 New private message</h2>
+        <p class="meta" style="margin:0">Only that person and the managers can see it. They can reply, but only managers can start one.</p>
+        <form id="pmForm" class="plain" style="display:flex;flex-direction:column;gap:8px">
+          <select id="pmTo" required aria-label="Send to"></select>
+          <textarea id="pmText" class="grow" rows="2" required maxlength="2000" placeholder="Write your private message"></textarea>
+          <div class="form-actions"><span class="form-err" id="pmErr"></span><button type="submit" class="primary priv">Send privately</button></div>
+        </form>
+      </div>
+      <div class="quick">
+        <h2 class="h2" id="pmTitle">🔒 Private messages</h2>
+        <p class="meta" style="margin:0" id="pmHelp"></p>
+        <div class="feed" id="pmFeed"></div>
       </div>
     </section>
 
@@ -704,6 +728,7 @@ const staffStripe = {"Praise":"var(--ok)","Late arrival":"var(--warn)","Left ear
 const roleName = r => r === "manager" ? "Manager" : r === "stylist" ? "Stylist" : "Front desk";
 
 let session = null, me = null, previewRole = "", current = "daily";
+let pmMsgs = [], pmReadRows = [], pmReads = {}, pmReady = false, pmOpen = null;   // private messages
 let daily = [], fups = {}, incidents = [], res = {}, notes = [], team = [];
 let pwOpen = false;
 let dEdit = null, rpEdit = null;
@@ -775,8 +800,10 @@ addEyes();
 new MutationObserver(() => addEyes()).observe(document.body, { childList: true, subtree: true });
 
 /* ---------- tabs & preview ---------- */
-const TABS = ["daily", "log", "supplies", "cash", "chat", "time", "oo", "apps", "levels", "training", "staff", "team"];
+const TABS = ["daily", "log", "supplies", "cash", "chat", "pm", "time", "oo", "apps", "levels", "training", "staff", "team"];
 function setTab(t) {
+  if (t === "pm" && !pmReady) t = "chat";
+  if (t === "pm") setTimeout(renderPM, 0);
   if ((t === "staff" || t === "team" || t === "apps" || t === "levels" || t === "training") && !isMgr()) t = "daily";
   if ((t === "daily" || t === "log" || t === "supplies" || t === "cash") && !isDesk()) t = "chat";
   current = t;
@@ -793,6 +820,7 @@ function applyRole() {
   $("tab-staff").hidden = !isMgr(); $("tab-team").hidden = !isMgr(); $("tab-apps").hidden = !isMgr(); $("tab-levels").hidden = !isMgr(); renderLevels(); $("tab-training").hidden = !isMgr(); renderTraining();
   $("hbMgr").hidden = !isMgr(); refreshHandbookMeta(); renderPush();
   $("roleBadge").textContent = roleName(effRole());
+  $("tab-pm").hidden = !pmReady;
   $("foot").textContent = isMgr() ? "Manager view. Deleted notes go to Deleted history at the bottom of each log; only managers can delete forever." : isDesk() ? "Everything you add is visible to the whole team. Keep notes factual." : "Announcements and chat are shared with the whole team.";
   setTab(current); renderAll();
 }
@@ -913,6 +941,10 @@ async function loadAll() {
   anns = ra.data || []; msgs = rm.data || []; timeOff = rt.data || []; oos = roo.data || []; goals = rgs.data || []; applicants = rap.data || []; myReports = rr.data || []; supItems = rsi.data || []; supNeeds = rsn.data || [];
   await Promise.all([fetchRange("d"), fetchRange("l")]);
   if (me.role !== "stylist" || me.also_desk) { const rco = await sb.from("cash_outs").select("*").order("created_at", { ascending: false }).limit(300); cashOuts = rco.data || []; await signPhotos(cashOuts.map(x => x.photo)); } else cashOuts = [];
+  { const rpm = await sb.from("private_messages").select("*").order("created_at", { ascending: true }).limit(3000);
+    pmReady = !rpm.error; pmMsgs = rpm.data || []; $("tab-pm").hidden = !pmReady;
+    const rpr = pmReady ? await sb.from("private_reads").select("*") : { data: [] };
+    pmReadRows = rpr.data || []; }
   { const ral = await sb.from("staff_alerts").select("*").order("created_at", { ascending: false }).limit(500); alerts = ral.data || []; }
   const rpj = me && (me.role === "manager" || me.role === "front_desk" || me.also_desk) ? await sb.from("print_jobs").select("*").order("created_at", {ascending: false}).limit(300) : { data: [] };
   prJobs = rpj.data || []; prReady = !rpj.error;
@@ -922,7 +954,7 @@ async function loadAll() {
 let reloadTimer = null;
 const scheduleReload = () => { clearTimeout(reloadTimer); reloadTimer = setTimeout(loadAll, 400); };
 
-function renderAll() { renderAlerts(); renderCash(); renderPrint(); renderDaily(); renderLog(); renderArch("d"); renderArch("l"); renderStaff(); renderTeam(); renderTodo(); renderChat(); renderTime(); renderOO(); renderApps(); renderSupplies(); renderMlog(); renderWriteups(); }
+function renderAll() { renderPM(); renderAlerts(); renderCash(); renderPrint(); renderDaily(); renderLog(); renderArch("d"); renderArch("l"); renderStaff(); renderTeam(); renderTodo(); renderChat(); renderTime(); renderOO(); renderApps(); renderSupplies(); renderMlog(); renderWriteups(); }
 
 /* ---------- staff write-ups ---------- */
 let writeups = [], wuOpen = null, wuSign = null, wuDel = null, wuPad = null;
@@ -2636,6 +2668,7 @@ function renderTeam() {
   $("teamFeed").innerHTML = team.map(p => `<article class="entry" style="--stripe:${p.role === "manager" ? "var(--accent)" : "var(--line)"}">
     <div class="row"><span><span class="name">${esc(p.name)}</span> <span class="meta">${esc(p.email)}</span></span><span class="tag">${roleName(p.role)}${p.role === "stylist" && p.also_desk ? " + Front desk" : ""}</span></div>
     ${p.email === me.email ? `<div class="actions"><span class="meta">This is you.</span><button class="link" data-tact="mypw">Change my password</button></div>${pwOpen ? `<div class="fu-box"><input id="myPw" type="password" minlength="6" autocomplete="new-password" placeholder="New password (6+ characters)"><div class="actions"><button class="primary" data-tact="mypw-save">Save password</button><button class="link" data-tact="mypw-cancel">Cancel</button><span class="form-err" id="myPwErr"></span></div></div>` : ""}` : confirmDel === "r:" + p.email ? `<div class="actions"><span class="meta">Reset ${esc(p.name)}'s password? They'll create a new one next time they sign in.</span><button class="link del" data-tact="reset-yes" data-email="${esc(p.email)}">Yes, reset</button><button class="link" data-tact="rm-no">Cancel</button></div>` : confirmDel === "t:" + p.email ? `<div class="actions"><span class="meta">Remove ${esc(p.name)}? They lose access right away.</span><button class="link del" data-tact="rm-yes" data-email="${esc(p.email)}">Yes, remove</button><button class="link" data-tact="rm-no">Keep</button></div>` : `<div class="actions"><select data-role-email="${esc(p.email)}" aria-label="Access level" style="width:auto;padding:4px 8px;font-size:.82rem">${["front_desk", "stylist", "manager"].map(r => `<option value="${r}"${r === p.role ? " selected" : ""}>${roleName(r)}</option>`).join("")}</select>${p.role === "stylist" ? `<label style="flex-direction:row;align-items:center;gap:6px;font-weight:500;font-size:.85rem;color:var(--ink)"><input type="checkbox" data-also="${esc(p.email)}" ${p.also_desk ? "checked" : ""} style="width:18px;height:18px;min-height:0"> Also works front desk</label>` : ""}<button class="link" data-tact="reset" data-email="${esc(p.email)}">Reset password</button><button class="link del" data-tact="rm" data-email="${esc(p.email)}">Remove</button></div>`}
+    ${pmReady && p.role !== "manager" && p.email !== me.email ? `<div class="actions"><button class="link" data-pmto="${esc(p.email)}">✉️ Message privately</button></div>` : ""}
   </article>`).join("");
 }
 $("teamFeed").addEventListener("change", async e => {
@@ -2676,6 +2709,92 @@ $("teamFeed").addEventListener("click", async e => {
   else if (a === "swap") { const p = team.find(x => x.email === email); ({ error } = await sb.from("staff").update({ role: p.role === "manager" ? "front_desk" : "manager" }).eq("email", email)); }
   if (error) alert(friendly(error));
   if (["rm-yes", "swap"].includes(a)) loadAll(); else renderTeam();
+});
+
+/* ---------- private messages (manager and one team member) ---------- */
+function pmThreads() { const g = {}; pmMsgs.forEach(m => (g[m.staff_email] = g[m.staff_email] || []).push(m)); return g; }
+const pmUnread = (email, list) => { const r = pmReads[email]; return list.filter(m => m.created_by !== me.email && (!r || m.created_at > r)).length; };
+const pmBubbles = list => list.map(m => `<div class="pm-msg${m.created_by === me.email ? " mine" : ""}"><div class="row"><b>${esc(m.created_by === me.email ? "You" : nameOf(m.created_by))}</b><span class="meta">${esc(whenFull(m.created_at))}</span></div><p class="note" style="margin:0;white-space:pre-wrap">${esc(m.body)}</p></div>`).join("");
+const pmReplyBox = email => `<div class="todo-add plain" style="flex-direction:row;margin-top:4px"><textarea id="pmr-${esc(email)}" class="grow" rows="1" maxlength="2000" placeholder="Write a reply"></textarea><button type="button" class="primary priv" data-pm="send" data-email="${esc(email)}">Send</button></div><span class="form-err" id="pmrErr"></span>`;
+function pmSetRead(email) {
+  pmReadRows = pmReadRows.filter(x => !(x.reader === me.email && x.staff_email === email));
+  pmReadRows.push({ reader: me.email, staff_email: email, read_at: new Date().toISOString() });
+  pmReads[email] = pmReadRows[pmReadRows.length - 1].read_at;
+}
+function pmMarkRead(email) {
+  pmSetRead(email);
+  sb.rpc("private_read", { p_staff: email }).then(() => {}, () => {});
+}
+function renderPM() {
+  if (!me || !$("pmFeed")) return;
+  const g = pmThreads(), open = current === "pm";
+  pmReads = {}; pmReadRows.filter(x => x.reader === me.email).forEach(x => pmReads[x.staff_email] = x.read_at);
+  const keep = pmOpen && $("pmr-" + pmOpen) ? $("pmr-" + pmOpen).value : null;
+  let unread = 0;
+  if (isMgr()) {
+    $("pmNewBox").hidden = false;
+    const cur = $("pmTo").value;
+    $("pmTo").innerHTML = `<option value="">Send to…</option>` + team.filter(p => p.role !== "manager" && p.email !== me.email).sort((a, b) => (a.name || "").localeCompare(b.name || ""))
+      .map(p => `<option value="${esc(p.email)}">${esc(p.name)} (${roleName(p.role)})</option>`).join("");
+    $("pmTo").value = cur;
+    $("pmTitle").textContent = "🔒 Private conversations";
+    $("pmHelp").textContent = "Every manager can read these. The rest of the team can't. Tap a name to open it.";
+    const last = l => l[l.length - 1];
+    const emails = Object.keys(g).sort((a, b) => last(g[a]).created_at > last(g[b]).created_at ? -1 : 1);
+    if (pmOpen && open && g[pmOpen] && pmUnread(pmOpen, g[pmOpen])) pmMarkRead(pmOpen);
+    emails.forEach(e => unread += pmUnread(e, g[e]));
+    $("pmFeed").innerHTML = emails.length ? emails.map(e => {
+      const l = g[e], lm = last(l), u = pmUnread(e, l), isOpen = pmOpen === e;
+      const preview = (lm.created_by === me.email ? "You: " : nameOf(lm.created_by).split(" ")[0] + ": ") + lm.body;
+      return `<article class="entry" style="--stripe:${u ? "var(--warn)" : "var(--private,var(--line))"}">
+        <button type="button" class="pm-head" data-pm="open" data-email="${esc(e)}" aria-expanded="${isOpen}"><span><span class="name">${esc(nameOf(e))}</span> ${u ? `<span class="pm-new">${u} new</span>` : ""}</span><span class="meta">${esc(whenFull(lm.created_at))} ${isOpen ? "▴" : "▾"}</span></button>
+        ${isOpen ? `<div class="pm-thread">${pmBubbles(l)}</div>${pmReplyBox(e)}` : `<p class="meta" style="margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(preview)}</p>`}
+      </article>`;
+    }).join("") : `<div class="meta">No private messages yet. Pick someone above, or tap ✉️ Message privately next to their name on the Managers ⚙ tab.</div>`;
+  } else {
+    $("pmNewBox").hidden = true;
+    $("pmTitle").textContent = "🔒 Private messages";
+    $("pmHelp").textContent = previewRole && realMgr() && !g[me.email] ? "Each person only sees their own private messages with the managers here." : "Only you and the managers can see these.";
+    const l = g[me.email] || [];
+    unread = l.length ? pmUnread(me.email, l) : 0;
+    if (open && unread) { pmMarkRead(me.email); unread = 0; }
+    pmOpen = l.length ? me.email : null;
+    $("pmFeed").innerHTML = l.length ? `<div class="pm-thread">${pmBubbles(l)}</div>${pmReplyBox(me.email)}` : `<div class="meta">No private messages. If a manager sends you one, it shows up here.</div>`;
+  }
+  if (keep !== null && pmOpen && $("pmr-" + pmOpen)) { $("pmr-" + pmOpen).value = keep; growBox($("pmr-" + pmOpen)); }
+  $("tab-pm").textContent = unread ? `Private 🔒 (${unread})` : "Private 🔒";
+}
+async function pmSend(email, body, errEl) {
+  errEl.textContent = "";
+  if (!email) { errEl.textContent = "Pick who it's for."; return false; }
+  if (!body) return false;
+  const { error } = await sb.from("private_messages").insert({ staff_email: email, body, created_by: me.email });
+  if (error) { errEl.textContent = friendly(error); return false; }
+  pmOpen = email; pmSetRead(email);
+  loadAll(); return true;
+}
+$("pmForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const to = $("pmTo").value, ok = await pmSend(to, $("pmText").value.trim(), $("pmErr"));
+  if (ok) { $("pmText").value = ""; growBox($("pmText")); $("pmTo").value = ""; }
+});
+$("pmFeed").addEventListener("click", async e => {
+  const b = e.target.closest("[data-pm]"); if (!b) return;
+  const email = b.dataset.email;
+  if (b.dataset.pm === "open") { pmOpen = pmOpen === email ? null : email; return renderPM(); }
+  if (b.dataset.pm === "send") {
+    const box = $("pmr-" + email); b.disabled = true;
+    const ok = await pmSend(email, box.value.trim(), $("pmrErr"));
+    b.disabled = false; if (ok) { box.value = ""; growBox(box); }
+  }
+});
+$("view-pm").addEventListener("input", e => { if (e.target.id && e.target.id.startsWith("pmr-")) growBox(e.target); });
+$("view-pm").addEventListener("keydown", e => { const t = e.target; if (t.id && t.id.startsWith("pmr-") && e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer: fine)").matches) { e.preventDefault(); const s = t.parentElement.querySelector("[data-pm=send]"); if (s) s.click(); } });
+$("teamFeed").addEventListener("click", e => {
+  const b = e.target.closest("[data-pmto]"); if (!b) return;
+  const email = b.dataset.pmto; pmOpen = email; setTab("pm"); renderPM();
+  const r = $("pmr-" + email);
+  if (r) r.focus(); else { $("pmTo").value = email; $("pmText").focus(); }
 });
 
 /* ---------- phone notifications ---------- */
